@@ -24,6 +24,9 @@ jobs:
       - name: Instalar dependencias
         run: pip install -r requirements.txt
 
+      - name: Ejecutar pruebas unitarias
+        run: pytest -v
+
       - name: Ejecutar alerta preventiva
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
