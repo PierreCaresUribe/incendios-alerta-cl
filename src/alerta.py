@@ -3,7 +3,8 @@ import hashlib
 import io
 import math
 import os
-from datetime import datetime, timezone
+import warnings
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,14 @@ FIRMS_EXPECTED_COLS = [
     "acq_date", "acq_time", "satellite", "instrument",
     "confidence", "version", "bright_ti5", "frp", "daynight"
 ]
+
+
+def _sanitize_error(err: Exception) -> str:
+    msg = str(err)
+    for secret in (FIRMS_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID):
+        if secret:
+            msg = msg.replace(secret, "***")
+    return msg
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -81,7 +90,14 @@ def fetch_boton_rojo(today_str: str) -> dict:
     xlsx_path = DATA_DIR / filename
     xlsx_path.write_bytes(raw)
 
-    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="Print area cannot be set to Defined name",
+            category=UserWarning,
+        )
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+
     ws = wb["BR_lista_comunas"]
     rows = ws.iter_rows(min_row=7, values_only=True)
     header = [str(c).strip() if c is not None else "" for c in next(rows)]
@@ -109,19 +125,26 @@ def fetch_boton_rojo(today_str: str) -> dict:
                 proximos_dias.add(d_val)
     wb.close()
 
+    total_pct = round(sum(p for _, p in hoy_rows) * 100, 1)
+
     return {
         "ok": True,
         "hoy": len(hoy_rows) > 0,
         "max_revisiones": max((h for h, _ in hoy_rows), default=0),
-        "max_pct": round(max((p for _, p in hoy_rows), default=0.0) * 100, 1),
+        "total_pct": total_pct,
         "proximos_dias": sorted(proximos_dias),
         "sha256_ok": True,
     }
 
 
-def fetch_firms() -> dict:
+def fetch_firms(now_utc: datetime | None = None) -> dict:
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc - timedelta(hours=24)
+
     bbox = f"{LON - 0.5:.2f},{LAT - 0.4:.2f},{LON + 0.5:.2f},{LAT + 0.4:.2f}"
-    url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{FIRMS_KEY}/VIIRS_NOAA20_NRT/{bbox}/1"
+    # Se piden 2 días UTC porque /1 solo devuelve el día UTC en curso
+    url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{FIRMS_KEY}/VIIRS_NOAA20_NRT/{bbox}/2"
     r = requests.get(url, timeout=30)
     r.raise_for_status()
 
@@ -135,6 +158,13 @@ def fetch_firms() -> dict:
 
     cercanos = []
     for row in reader:
+        acq_time = row["acq_time"].zfill(4)
+        dt_utc = datetime.strptime(
+            f"{row['acq_date']} {acq_time}", "%Y-%m-%d %H%M"
+        ).replace(tzinfo=timezone.utc)
+        if dt_utc < cutoff_utc:
+            continue
+
         f_lat = float(row["latitude"])
         f_lon = float(row["longitude"])
         dist = haversine_km(LAT, LON, f_lat, f_lon)
@@ -142,7 +172,7 @@ def fetch_firms() -> dict:
             cercanos.append({
                 "dist_km": round(dist, 1),
                 "date": row["acq_date"],
-                "time_utc": row["acq_time"].zfill(4),
+                "time_utc": acq_time,
                 "conf": row["confidence"],
             })
 
@@ -184,17 +214,17 @@ def main() -> None:
     try:
         br = fetch_boton_rojo(today_str)
     except Exception as e:
-        br = {"ok": False, "error": str(e)}
+        br = {"ok": False, "error": _sanitize_error(e)}
 
     try:
-        firms = fetch_firms()
+        firms = fetch_firms(now_utc=now_utc)
     except Exception as e:
-        firms = {"ok": False, "error": str(e)}
+        firms = {"ok": False, "error": _sanitize_error(e)}
 
     try:
         meteo = fetch_open_meteo()
     except Exception as e:
-        meteo = {"ok": False, "error": str(e)}
+        meteo = {"ok": False, "error": _sanitize_error(e)}
 
     lines = [f"Aviso preventivo — {COM_NAME} ({today_str}, {hora_str} hora Chile)"]
 
@@ -202,7 +232,7 @@ def main() -> None:
         if br["hoy"]:
             lines.append(
                 f"Botón Rojo HOY: SÍ (hasta {br['max_revisiones']}/5 revisiones, "
-                f"máx. {br['max_pct']}% de sup. con vegetación)."
+                f"{br['total_pct']}% de sup. con vegetación)."
             )
         else:
             lines.append("Botón Rojo HOY: No listado en esta corrida.")
