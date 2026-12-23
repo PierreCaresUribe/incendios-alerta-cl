@@ -18,3 +18,4 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 # Completar .env y ejecutar:
 python src\alerta.py
+```
