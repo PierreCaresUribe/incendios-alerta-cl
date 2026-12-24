@@ -1,6 +1,7 @@
 ﻿import csv
 import hashlib
 import io
+import json
 import math
 import os
 import warnings
@@ -18,6 +19,9 @@ load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 FIRMS_KEY = os.getenv("FIRMS_MAP_KEY", "").strip()
+DATABRICKS_HOST = os.getenv("DATABRICKS_HOST", "").strip().rstrip("/")
+DATABRICKS_TOKEN = os.getenv("DATABRICKS_TOKEN", "").strip()
+DATABRICKS_VOLUME = os.getenv("DATABRICKS_VOLUME", "/Volumes/workspace/default/raw").strip().rstrip("/")
 
 COM_ID = int(os.getenv("PILOT_COM_ID", "7406"))
 COM_NAME = os.getenv("PILOT_COM_NAME", "San Javier")
@@ -43,7 +47,7 @@ FIRMS_EXPECTED_COLS = [
 
 def _sanitize_error(err: Exception) -> str:
     msg = str(err)
-    for secret in (FIRMS_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID):
+    for secret in (FIRMS_KEY, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, DATABRICKS_TOKEN, DATABRICKS_HOST):
         if secret:
             msg = msg.replace(secret, "***")
     return msg
@@ -134,6 +138,8 @@ def fetch_boton_rojo(today_str: str) -> dict:
         "total_pct": total_pct,
         "proximos_dias": sorted(proximos_dias),
         "sha256_ok": True,
+        "filename": filename,
+        "raw_bytes": raw,
     }
 
 
@@ -176,7 +182,11 @@ def fetch_firms(now_utc: datetime | None = None) -> dict:
                 "conf": row["confidence"],
             })
 
-    return {"ok": True, "cercanos": sorted(cercanos, key=lambda x: x["dist_km"])}
+    return {
+        "ok": True,
+        "cercanos": sorted(cercanos, key=lambda x: x["dist_km"]),
+        "raw_bytes": r.text.encode("utf-8"),
+    }
 
 
 def fetch_open_meteo() -> dict:
@@ -190,13 +200,95 @@ def fetch_open_meteo() -> dict:
     }
     r = requests.get(url, params=params, timeout=30)
     r.raise_for_status()
-    d = r.json().get("daily", {})
+    payload = r.json()
+    d = payload.get("daily", {})
     return {
         "ok": True,
         "temp_max": d["temperature_2m_max"][0],
         "wind_max": d["wind_speed_10m_max"][0],
         "hum_min": d["relative_humidity_2m_min"][0],
+        "raw_bytes": json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
     }
+
+
+def upload_to_databricks(rel_path: str, content: bytes) -> None:
+    url = f"{DATABRICKS_HOST}/api/2.0/fs/files{DATABRICKS_VOLUME}/{rel_path}?overwrite=true"
+    r = requests.put(
+        url,
+        headers={"Authorization": f"Bearer {DATABRICKS_TOKEN}"},
+        data=content,
+        timeout=60,
+    )
+    r.raise_for_status()
+
+
+def archive_run_to_databricks(
+    today_str: str,
+    now_utc: datetime,
+    br: dict,
+    firms: dict,
+    meteo: dict,
+    telegram_sent: bool,
+    telegram_error: str | None = None,
+) -> None:
+    if not DATABRICKS_HOST or not DATABRICKS_TOKEN:
+        print("[SKIP] Databricks no configurado (faltan DATABRICKS_HOST/DATABRICKS_TOKEN).")
+        return
+
+    prefix = f"fecha={today_str}"
+    uploaded = []
+
+    if br.get("ok") and br.get("raw_bytes"):
+        path = f"{prefix}/conaf_{br['filename']}"
+        upload_to_databricks(path, br["raw_bytes"])
+        uploaded.append(path)
+
+    if firms.get("ok") and firms.get("raw_bytes"):
+        path = f"{prefix}/firms.csv"
+        upload_to_databricks(path, firms["raw_bytes"])
+        uploaded.append(path)
+
+    if meteo.get("ok") and meteo.get("raw_bytes"):
+        path = f"{prefix}/open_meteo.json"
+        upload_to_databricks(path, meteo["raw_bytes"])
+        uploaded.append(path)
+
+    estado = {
+        "fecha_cl": today_str,
+        "timestamp_utc": now_utc.isoformat(),
+        "comuna": COM_NAME,
+        "com_id": COM_ID,
+        "telegram_enviado": telegram_sent,
+        "telegram_error": telegram_error,
+        "fuentes": {
+            "boton_rojo": {
+                "ok": br.get("ok", False),
+                "hoy": br.get("hoy"),
+                "max_revisiones": br.get("max_revisiones"),
+                "total_pct": br.get("total_pct"),
+                "sha256_ok": br.get("sha256_ok"),
+                "error": br.get("error"),
+            },
+            "firms": {
+                "ok": firms.get("ok", False),
+                "total_cercanos_km": len(firms.get("cercanos", [])) if firms.get("ok") else None,
+                "error": firms.get("error"),
+            },
+            "open_meteo": {
+                "ok": meteo.get("ok", False),
+                "temp_max": meteo.get("temp_max"),
+                "wind_max": meteo.get("wind_max"),
+                "hum_min": meteo.get("hum_min"),
+                "error": meteo.get("error"),
+            },
+        },
+        "archivos_subidos": uploaded,
+    }
+    estado_path = f"{prefix}/estado_ejecucion.json"
+    upload_to_databricks(estado_path, json.dumps(estado, ensure_ascii=False, indent=2).encode("utf-8"))
+    uploaded.append(estado_path)
+
+    print(f"[OK] Subidos a Databricks ({len(uploaded)} archivos): {', '.join(uploaded)}")
 
 
 def send_telegram(text: str) -> None:
@@ -270,8 +362,21 @@ def main() -> None:
 
     msg = "\n".join(lines)
     print(msg)
-    send_telegram(msg)
-    print("\n[OK] Mensaje enviado por Telegram.")
+
+    telegram_sent = False
+    telegram_error = None
+    try:
+        send_telegram(msg)
+        telegram_sent = True
+        print("\n[OK] Mensaje enviado por Telegram.")
+    except Exception as e:
+        telegram_error = _sanitize_error(e)
+        print(f"\n[FALLA] Telegram: {telegram_error}")
+
+    try:
+        archive_run_to_databricks(today_str, now_utc, br, firms, meteo, telegram_sent, telegram_error)
+    except Exception as e:
+        print(f"[FALLA] Subida a Databricks: {_sanitize_error(e)}")
 
 
 if __name__ == "__main__":
